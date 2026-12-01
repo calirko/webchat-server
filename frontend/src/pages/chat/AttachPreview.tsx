@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+type Stroke = { color: string; width: number; points: [number, number][] };
+const COLORS = ['#ef4444', '#facc15', '#22c55e', '#3b82f6', '#ffffff', '#000000'];
 
 export interface AttachPreviewProps {
   /** A device file picked in the composer… */
@@ -9,8 +12,9 @@ export interface AttachPreviewProps {
   initialCaption?: string;
   sending: boolean;
   onCancel: () => void;
-  /** caption is empty for audio (v1: audio goes out as a voice note, no caption) */
-  onSend: (caption: string) => void;
+  /** caption is empty for audio (v1: audio goes out as a voice note, no caption).
+   *  `edited` is set when the user drew on an image: send it instead of `file`. */
+  onSend: (caption: string, edited?: File) => void;
 }
 
 /** v1-style full-screen attachment preview with a caption input. */
@@ -30,6 +34,86 @@ export default function AttachPreview({ file, media, initialCaption, sending, on
       : mime.startsWith('audio/')
         ? 'audio'
         : 'file';
+
+  // ── Drawing (device images only: remote URLs would taint the canvas) ──
+  const canDraw = kind === 'image' && !!file && mime !== 'image/gif';
+  const [drawing, setDrawing] = useState(false);
+  const [color, setColor] = useState(COLORS[0]);
+  const [strokes, setStrokes] = useState<Stroke[]>([]);
+  const [img, setImg] = useState<HTMLImageElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const active = useRef<Stroke | null>(null);
+
+  useEffect(() => {
+    if (!canDraw) return;
+    const i = new Image();
+    i.onload = () => setImg(i);
+    i.src = url;
+  }, [canDraw, url]);
+
+  const redraw = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c || !img) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const s of active.current ? [...strokes, active.current] : strokes) {
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width;
+      ctx.beginPath();
+      s.points.forEach(([x, y], n) => (n ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      if (s.points.length === 1) ctx.lineTo(s.points[0][0] + 0.01, s.points[0][1]);
+      ctx.stroke();
+    }
+  }, [img, strokes]);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c || !img) return;
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    redraw();
+  }, [img]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(redraw, [redraw]);
+
+  function toCanvas(e: React.PointerEvent<HTMLCanvasElement>): { x: number; y: number; scale: number } {
+    const c = e.currentTarget;
+    const r = c.getBoundingClientRect();
+    const scale = c.width / r.width;
+    return { x: (e.clientX - r.left) * scale, y: (e.clientY - r.top) * scale, scale };
+  }
+  function onDown(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (!drawing) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const { x, y, scale } = toCanvas(e);
+    active.current = { color, width: 5 * scale, points: [[x, y]] };
+    redraw();
+  }
+  function onMove(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (!active.current) return;
+    const { x, y } = toCanvas(e);
+    active.current.points.push([x, y]);
+    redraw();
+  }
+  function onUp() {
+    const s = active.current;
+    active.current = null;
+    if (s) setStrokes((prev) => [...prev, s]);
+  }
+
+  async function submit() {
+    if (kind === 'audio') return onSend('');
+    const text = caption.trim();
+    const c = canvasRef.current;
+    if (!canDraw || !c || !strokes.length || !file) return onSend(text);
+    const outType = mime === 'image/png' ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise<Blob | null>((res) => c.toBlob(res, outType, 0.92));
+    if (!blob) return onSend(text);
+    const base = file.name.replace(/\.[^.]+$/, '') || 'image';
+    onSend(text, new File([blob], `${base}.${outType === 'image/png' ? 'png' : 'jpg'}`, { type: outType }));
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -54,17 +138,62 @@ export default function AttachPreview({ file, media, initialCaption, sending, on
         >
           ✕
         </button>
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-medium">{name}</div>
           <div className="text-xs text-white/50">
             {mime || 'file'}
             {file ? ` · ${(file.size / 1024).toFixed(0)} KB` : ''}
           </div>
         </div>
+        {canDraw && drawing && (
+          <>
+            <button
+              onClick={() => setStrokes((p) => p.slice(0, -1))}
+              disabled={!strokes.length}
+              aria-label="Undo"
+              title="Undo"
+              className="rounded px-2 py-1 text-xl text-white/80 hover:bg-white/10 disabled:opacity-30"
+            >
+              ↶
+            </button>
+            <div className="flex items-center gap-1.5">
+              {COLORS.map((c) => (
+                <button
+                  key={c}
+                  onClick={() => setColor(c)}
+                  aria-label={`Color ${c}`}
+                  className={`h-6 w-6 rounded-full border-2 ${color === c ? 'scale-110 border-white' : 'border-white/30'}`}
+                  style={{ background: c }}
+                />
+              ))}
+            </div>
+          </>
+        )}
+        {canDraw && (
+          <button
+            onClick={() => setDrawing((d) => !d)}
+            aria-label="Draw"
+            aria-pressed={drawing}
+            title="Draw"
+            className={`rounded-full px-2.5 py-1.5 text-lg ${drawing ? 'bg-white text-black' : 'text-white/80 hover:bg-white/10'}`}
+          >
+            ✎
+          </button>
+        )}
       </div>
 
       <div className="flex min-h-0 flex-1 items-center justify-center p-4">
-        {kind === 'image' && <img src={url} alt="" className="max-h-full max-w-full object-contain" />}
+        {canDraw && (
+          <canvas
+            ref={canvasRef}
+            onPointerDown={onDown}
+            onPointerMove={onMove}
+            onPointerUp={onUp}
+            onPointerCancel={onUp}
+            className={`max-h-full max-w-full object-contain ${drawing ? 'cursor-crosshair touch-none' : ''}`}
+          />
+        )}
+        {kind === 'image' && !canDraw && <img src={url} alt="" className="max-h-full max-w-full object-contain" />}
         {kind === 'video' && <video src={url} controls className="max-h-full max-w-full" />}
         {kind === 'audio' && (
           <div className="flex flex-col items-center gap-4 text-white">
@@ -85,7 +214,7 @@ export default function AttachPreview({ file, media, initialCaption, sending, on
         className="flex items-center gap-2 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
         onSubmit={(e) => {
           e.preventDefault();
-          onSend(kind === 'audio' ? '' : caption.trim());
+          void submit();
         }}
       >
         {kind !== 'audio' && (

@@ -732,8 +732,8 @@ function Thread({ conv, convs, names, aliases, presence, jumpTo, onBack, onArchi
     void dispatchSend(tempId, item);
   }
 
-  async function sendAttachment(caption: string) {
-    const f = attachFile;
+  async function sendAttachment(caption: string, edited?: File) {
+    const f = edited ?? attachFile;
     if (!f) return;
     setSendError('');
     setAttachFile(null); // close the preview synchronously; the temp owns the visual
@@ -1560,7 +1560,7 @@ function Thread({ conv, convs, names, aliases, presence, jumpTo, onBack, onArchi
           file={attachFile}
           sending={false}
           onCancel={() => setAttachFile(null)}
-          onSend={(caption) => void sendAttachment(caption)}
+          onSend={(caption, edited) => void sendAttachment(caption, edited)}
         />
       )}
 
