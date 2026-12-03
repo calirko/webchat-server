@@ -7,6 +7,12 @@
  * created/resumed on the first click or key press (installSoundUnlock). Until
  * then a chime is silently skipped; once unlocked it keeps working while the
  * tab is in the background.
+ *
+ * Between chimes the context is suspended. A running AudioContext keeps an
+ * output stream open even when silent, which holds the audio device busy —
+ * e.g. multipoint Bluetooth headphones won't hand over to a phone while the
+ * PC is "playing" silence. The page's sticky user activation lets us resume
+ * it later without a fresh gesture.
  */
 
 const SOUND_KEY = 'wa_sound';
@@ -14,6 +20,17 @@ const THROTTLE_MS = 1500;
 
 let ctx: AudioContext | null = null;
 let lastPlayed = 0;
+let unlocked = false;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+const IDLE_SUSPEND_MS = 500;
+
+/** Suspend the context shortly after the last sound so the output stream closes. */
+function scheduleSuspend(afterMs: number): void {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (ctx?.state === 'running') void ctx.suspend().catch(() => {});
+  }, afterMs);
+}
 
 export function soundEnabled(): boolean {
   try {
@@ -48,11 +65,15 @@ function context(): AudioContext | null {
 export function installSoundUnlock(): void {
   const unlock = () => {
     const c = context();
-    if (c?.state === 'suspended') void c.resume().catch(() => {});
-    if (c?.state === 'running') {
+    if (!c) return;
+    const done = () => {
+      unlocked = true;
       window.removeEventListener('pointerdown', unlock, true);
       window.removeEventListener('keydown', unlock, true);
-    }
+      scheduleSuspend(0); // nothing to play yet — don't hold the device
+    };
+    if (c.state === 'running') done();
+    else void c.resume().then(() => { if (c.state === 'running') done(); }, () => {});
   };
   window.addEventListener('pointerdown', unlock, true);
   window.addEventListener('keydown', unlock, true);
@@ -67,8 +88,15 @@ export function playChime(opts: { force?: boolean } = {}): boolean {
   const now = Date.now();
   if (!opts.force && now - lastPlayed < THROTTLE_MS) return true; // already chimed for this burst
   const c = context();
-  if (!c || c.state !== 'running') return false;
+  if (!c || !unlocked || c.state === 'closed') return false;
   lastPlayed = now;
+  clearTimeout(idleTimer);
+  if (c.state === 'running') schedule(c);
+  else void c.resume().then(() => schedule(c), () => {});
+  return true;
+}
+
+function schedule(c: AudioContext): void {
   const t0 = c.currentTime;
   for (const [freq, at] of [
     [880, 0],
@@ -85,5 +113,5 @@ export function playChime(opts: { force?: boolean } = {}): boolean {
     osc.start(t0 + at);
     osc.stop(t0 + at + 0.2);
   }
-  return true;
+  scheduleSuspend(320 + IDLE_SUSPEND_MS); // last tone ends at +0.32s
 }
